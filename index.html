@@ -108,6 +108,45 @@
         display: flex; align-items: center; justify-content: center;
         flex-direction: column; color: white; cursor: pointer;
     }
+
+    /* 6. 脚底蓝牙连接面板 */
+    #ble-panel {
+        position: absolute;
+        top: 20px; left: 20px;
+        width: 220px;
+        padding: 12px;
+        z-index: 250;
+        color: #fff;
+        background: rgba(0, 5, 10, 0.82);
+        backdrop-filter: blur(12px);
+        border: 1px solid rgba(0, 255, 255, 0.35);
+        border-radius: 10px;
+        box-sizing: border-box;
+    }
+    #ble-connect {
+        width: 100%;
+        padding: 9px 12px;
+        border: 1px solid #00ffff;
+        border-radius: 7px;
+        color: #001014;
+        background: #00ffff;
+        font-family: inherit;
+        font-weight: bold;
+        cursor: pointer;
+    }
+    #ble-connect:disabled {
+        cursor: wait;
+        opacity: 0.65;
+    }
+    #ble-status, #ble-signal {
+        margin-top: 7px;
+        font-size: 10px;
+        line-height: 1.4;
+        color: #9fb8bd;
+    }
+    #ble-status[data-state="connected"] { color: #7dffaf; }
+    #ble-status[data-state="error"] { color: #ff8a8a; }
+    #ble-signal { color: #fff; }
     video { display: none; }
   </style>
 </head>
@@ -116,6 +155,12 @@
   <div id="overlay" onclick="startExperience()">
     <h1 style="letter-spacing: 5px;">SYSTEM START</h1>
     <p style="color:#0ff; font-size: 12px;">CLICK TO INITIALIZE AUDIO & CAMERA</p>
+  </div>
+
+  <div id="ble-panel">
+    <button id="ble-connect" type="button" onclick="connectBluetooth(event)">连接脚底蓝牙</button>
+    <div id="ble-status" data-state="idle">状态：未连接</div>
+    <div id="ble-signal">鞋底信号：等待连接</div>
   </div>
 
   <canvas id="fluid-canvas"></canvas>
@@ -445,10 +490,229 @@
     let smoothSpeed = 0, smoothStride = 0, smoothPosture = 0;
     let lastHipY = 0;
     let currentKey = "neutral";
+    let pendingKey = "neutral";
+    let pendingSince = 0;
+    let bodyDetected = false;
+    let bodyDotX = 0;
+    let bodyDotY = 0;
+
+    // ============================================
+    // PART 5: 脚底 BLE 与身体动作融合
+    // ============================================
+    const BLE_SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+    const BLE_CHARACTERISTIC_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+    const BLE_DEVICE_NAME = "SymbioShoe";
+    const BLE_SIGNAL_TIMEOUT = 1600;
+    const EMOTION_STABLE_TIME = 450;
+
+    const bleMoodKeys = {
+        A: "sad",
+        B: "angry",
+        C: "happy",
+        D: "relaxed"
+    };
+    const bleMoodLabels = {
+        A: "悲伤",
+        B: "愤怒",
+        C: "快乐",
+        D: "平静"
+    };
+    const bleMoodVectors = {
+        sad:     { x: -0.70, y: -0.60 },
+        angry:   { x: -0.80, y:  0.85 },
+        happy:   { x:  0.78, y:  0.75 },
+        relaxed: { x:  0.68, y: -0.58 }
+    };
+
+    const bleUi = {
+        button: document.getElementById('ble-connect'),
+        status: document.getElementById('ble-status'),
+        signal: document.getElementById('ble-signal')
+    };
+
+    let bleDevice = null;
+    let bleCharacteristic = null;
+    let bleConnected = false;
+    let latestBleKey = null;
+    let lastBleSignalAt = 0;
+
+    function setBluetoothStatus(text, state = "idle") {
+        bleUi.status.innerText = `状态：${text}`;
+        bleUi.status.dataset.state = state;
+    }
+
+    function applyEmotion(newKey) {
+        if (newKey === currentKey) return;
+
+        currentKey = newKey;
+        titleEl.innerText = presets[newKey].label;
+
+        const pre = presets[newKey];
+        Object.assign(targetParams, pre.p);
+        Object.assign(targetColors.base, pre.c.base);
+        Object.assign(targetColors.mid, pre.c.mid);
+        Object.assign(targetColors.high, pre.c.high);
+
+        ui.speed.value = pre.p.speed * 100;
+        ui.warp.value = pre.p.warp * 100;
+        ui.scale.value = (pre.p.scale - 0.5) / 1.5 * 100;
+        ui.sharp.value = pre.p.sharpness * 100;
+        ui.cBase.value = rgbToHex(pre.c.base);
+        ui.cMid.value = rgbToHex(pre.c.mid);
+        ui.cHigh.value = rgbToHex(pre.c.high);
+
+        updateAudioMix();
+    }
+
+    function proposeEmotion(newKey) {
+        if (newKey === currentKey) {
+            pendingKey = newKey;
+            pendingSince = 0;
+            return;
+        }
+
+        const now = performance.now();
+        if (pendingKey !== newKey) {
+            pendingKey = newKey;
+            pendingSince = now;
+            return;
+        }
+
+        if (now - pendingSince >= EMOTION_STABLE_TIME) {
+            applyEmotion(newKey);
+            pendingSince = 0;
+        }
+    }
+
+    function updateFusedEmotion() {
+        const bleActive = bleConnected &&
+            latestBleKey &&
+            Date.now() - lastBleSignalAt <= BLE_SIGNAL_TIMEOUT;
+        const bodyActive = bodyDetected && smoothSpeed > 2.0;
+
+        if (!bodyDetected && !bleActive) {
+            dotX = 0;
+            dotY = 0;
+            proposeEmotion("neutral");
+            return;
+        }
+
+        if (bleActive) {
+            const footVector = bleMoodVectors[latestBleKey];
+            if (bodyDetected) {
+                // 身体明显运动时两路较均衡；身体静止时提高鞋底信号权重。
+                const footWeight = bodyActive ? 0.45 : 0.70;
+                const bodyWeight = 1 - footWeight;
+                dotX = bodyDotX * bodyWeight + footVector.x * footWeight;
+                dotY = bodyDotY * bodyWeight + footVector.y * footWeight;
+            } else {
+                dotX = footVector.x;
+                dotY = footVector.y;
+            }
+        } else {
+            dotX = bodyDotX;
+            dotY = bodyDotY;
+        }
+
+        let newKey = "neutral";
+        if (bleActive || bodyActive) {
+            if (dotY >= 0) newKey = dotX >= 0 ? "happy" : "angry";
+            else           newKey = dotX >= 0 ? "relaxed" : "sad";
+        }
+        proposeEmotion(newKey);
+    }
+
+    function handleBluetoothValue(event) {
+        const value = event.target.value;
+        const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        const text = new TextDecoder().decode(bytes).trim().toUpperCase();
+        const signalCode = text.charAt(0);
+        const moodKey = bleMoodKeys[signalCode];
+
+        if (!moodKey) {
+            bleUi.signal.innerText = `鞋底信号：无法识别 (${text || "空数据"})`;
+            return;
+        }
+
+        latestBleKey = moodKey;
+        lastBleSignalAt = Date.now();
+        bleUi.signal.innerText = `鞋底信号：${signalCode} · ${bleMoodLabels[signalCode]}`;
+        updateFusedEmotion();
+    }
+
+    function handleBluetoothDisconnect() {
+        bleConnected = false;
+        bleCharacteristic = null;
+        latestBleKey = null;
+        lastBleSignalAt = 0;
+        bleUi.button.disabled = false;
+        bleUi.button.innerText = "重新连接脚底蓝牙";
+        setBluetoothStatus("连接已断开", "error");
+        bleUi.signal.innerText = "鞋底信号：等待重新连接";
+        updateFusedEmotion();
+    }
+
+    async function connectBluetooth(event) {
+        if (event) event.stopPropagation();
+
+        if (!navigator.bluetooth) {
+            setBluetoothStatus("当前浏览器不支持 Web Bluetooth", "error");
+            bleUi.signal.innerText = "请使用支持 Web Bluetooth 的浏览器";
+            return;
+        }
+
+        bleUi.button.disabled = true;
+        setBluetoothStatus("正在选择设备...");
+
+        try {
+            bleDevice = await navigator.bluetooth.requestDevice({
+                filters: [{ services: [BLE_SERVICE_UUID] }],
+                optionalServices: [BLE_SERVICE_UUID]
+            });
+
+            bleDevice.addEventListener('gattserverdisconnected', handleBluetoothDisconnect);
+            setBluetoothStatus("正在建立连接...");
+
+            const server = await bleDevice.gatt.connect();
+            const service = await server.getPrimaryService(BLE_SERVICE_UUID);
+            bleCharacteristic = await service.getCharacteristic(BLE_CHARACTERISTIC_UUID);
+            await bleCharacteristic.startNotifications();
+            bleCharacteristic.addEventListener(
+                'characteristicvaluechanged',
+                handleBluetoothValue
+            );
+
+            bleConnected = true;
+            bleUi.button.innerText = "脚底蓝牙已连接";
+            setBluetoothStatus(`${bleDevice.name || BLE_DEVICE_NAME} 已连接`, "connected");
+            bleUi.signal.innerText = "鞋底信号：等待设备数据";
+
+            try {
+                const initialValue = await bleCharacteristic.readValue();
+                handleBluetoothValue({ target: { value: initialValue } });
+            } catch (readError) {
+                console.info("Waiting for the first BLE notification.", readError);
+            }
+        } catch (error) {
+            bleUi.button.disabled = false;
+            if (error.name === "NotFoundError") {
+                setBluetoothStatus("未选择设备");
+            } else {
+                console.error("Bluetooth connection failed:", error);
+                setBluetoothStatus(`连接失败：${error.message}`, "error");
+            }
+        }
+    }
+
+    if (!navigator.bluetooth) {
+        bleUi.button.disabled = true;
+        setBluetoothStatus("当前浏览器不支持 Web Bluetooth", "error");
+    }
 
     function onPoseResults(results) {
         skCtx.clearRect(0, 0, 640, 360);
         if (results.poseLandmarks) {
+            bodyDetected = true;
             const lm = results.poseLandmarks;
             drawConnectors(skCtx, lm, POSE_CONNECTIONS, {color: '#0ff', lineWidth: 2});
             drawLandmarks(skCtx, lm, {color: '#f0f', lineWidth: 1, radius: 2});
@@ -466,41 +730,16 @@
             const posture = (shoulderY - nose.y) * 100;
             smoothPosture = smoothPosture * 0.9 + posture * 0.1;
 
-            let rawY = (smoothSpeed - 3.0) / 8.0; 
-            dotY = Math.max(-1, Math.min(1, rawY));
+            let rawY = (smoothSpeed - 3.0) / 8.0;
+            bodyDotY = Math.max(-1, Math.min(1, rawY));
 
             let score = smoothStride + smoothPosture;
             let rawX = (score - 25) / 15.0;
-            dotX = Math.max(-1, Math.min(1, rawX));
-
-            let newKey = "neutral";
-            if(smoothSpeed > 2.0) {
-                if(dotY >= 0) newKey = (dotX >= 0) ? "happy" : "angry";
-                else          newKey = (dotX >= 0) ? "relaxed" : "sad";
-            }
-
-            if(newKey !== currentKey) {
-                currentKey = newKey;
-                titleEl.innerText = presets[newKey].label;
-                
-                // 切换视觉预设
-                const pre = presets[newKey];
-                Object.assign(targetParams, pre.p);
-                Object.assign(targetColors.base, pre.c.base);
-                Object.assign(targetColors.mid, pre.c.mid);
-                Object.assign(targetColors.high, pre.c.high);
-
-                ui.speed.value = pre.p.speed * 100;
-                ui.warp.value = pre.p.warp * 100;
-                ui.scale.value = (pre.p.scale - 0.5)/1.5 * 100;
-                ui.sharp.value = pre.p.sharpness * 100;
-                ui.cBase.value = rgbToHex(pre.c.base);
-                ui.cMid.value = rgbToHex(pre.c.mid);
-                ui.cHigh.value = rgbToHex(pre.c.high);
-
-                // 切换音频
-                updateAudioMix();
-            }
+            bodyDotX = Math.max(-1, Math.min(1, rawX));
+            updateFusedEmotion();
+        } else {
+            bodyDetected = false;
+            updateFusedEmotion();
         }
     }
 
