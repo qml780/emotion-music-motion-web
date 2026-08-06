@@ -3,12 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="icon" href="data:,">
   <title>情感计算流体控制台 - 音频集成版</title>
   
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
-
   <style>
     /* ================= 基础布局 ================= */
     body, html {
@@ -72,6 +69,17 @@
       overflow: hidden;
     }
     #skeleton-canvas { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+    #camera-status {
+      position: absolute;
+      left: 8px; right: 8px; bottom: 7px;
+      padding: 4px 6px;
+      border-radius: 4px;
+      color: #00ffff;
+      background: rgba(0, 0, 0, 0.72);
+      font-size: 9px;
+      text-align: center;
+      z-index: 2;
+    }
 
     /* 4. 右下角罗素情感环 */
     #graph-container {
@@ -107,6 +115,12 @@
         background: rgba(0,0,0,0.9); z-index: 200;
         display: flex; align-items: center; justify-content: center;
         flex-direction: column; color: white; cursor: pointer;
+    }
+    #startup-status {
+        min-height: 18px;
+        margin-top: 12px;
+        color: #9fb8bd;
+        font-size: 11px;
     }
 
     /* 6. 脚底蓝牙连接面板 */
@@ -155,6 +169,7 @@
   <div id="overlay" onclick="startExperience()">
     <h1 style="letter-spacing: 5px;">SYSTEM START</h1>
     <p style="color:#0ff; font-size: 12px;">CLICK TO INITIALIZE AUDIO & CAMERA</p>
+    <p id="startup-status">点击后会先启动摄像头，再加载轻量 AI 模型</p>
   </div>
 
   <div id="ble-panel">
@@ -189,16 +204,17 @@
   <div id="pip-container">
     <video class="input_video"></video>
     <canvas id="skeleton-canvas" width="640" height="360"></canvas>
+    <div id="camera-status">等待启动摄像头</div>
   </div>
 
   <div id="graph-container">
     <canvas id="graph-canvas" width="320" height="320"></canvas>
   </div>
 
-  <audio id="audio-happy" src="joy.MP3" loop preload="auto"></audio>
-  <audio id="audio-angry" src="angry.MP3" loop preload="auto"></audio>
-  <audio id="audio-sad" src="sad.MP3" loop preload="auto"></audio>
-  <audio id="audio-relaxed" src="calm.MP3" loop preload="auto"></audio>
+  <audio id="audio-happy" src="joy.MP3" loop preload="none"></audio>
+  <audio id="audio-angry" src="angry.MP3" loop preload="none"></audio>
+  <audio id="audio-sad" src="sad.MP3" loop preload="none"></audio>
+  <audio id="audio-relaxed" src="calm.MP3" loop preload="none"></audio>
 
 
   <script>
@@ -208,7 +224,9 @@
     const fluidCanvas = document.getElementById('fluid-canvas');
     const fCtx = fluidCanvas.getContext('2d', { alpha: false });
     
-    const SIM_W = 200, SIM_H = 150;
+    // 降低离屏模拟分辨率；最终仍平滑放大到全屏。
+    const SIM_W = 120, SIM_H = 90;
+    const FLUID_FRAME_INTERVAL = 1000 / 30;
     const offCanvas = document.createElement('canvas');
     offCanvas.width = SIM_W; offCanvas.height = SIM_H;
     const offCtx = offCanvas.getContext('2d');
@@ -217,6 +235,7 @@
     
     let disturbMap = new Float32Array(SIM_W * SIM_H);
     let time = 0;
+    let lastFluidFrame = 0;
 
     const params = { speed: 0.1, warp: 0.2, scale: 0.8, sharpness: 0.4 };
     const colors = { base: {r:0,g:8,b:15}, mid: {r:0,g:68,b:85}, high: {r:0,g:255,b:255} };
@@ -268,8 +287,12 @@
     let analyser = null, dataArray = null;
     let audioElements = {};
 
-    function drawFluid() {
+    function drawFluid(frameTime = 0) {
         requestAnimationFrame(drawFluid);
+        const frameDelta = frameTime - lastFluidFrame;
+        if (frameDelta < FLUID_FRAME_INTERVAL) return;
+        lastFluidFrame = frameTime;
+        const timeScale = Math.min(2.5, frameDelta / (1000 / 60));
 
         for(let k in params) params[k] = lerp(params[k], targetParams[k], 0.05);
         ['base','mid','high'].forEach(k => {
@@ -290,7 +313,7 @@
 
         // 音频驱动物理参数
         let boost = audioEnergy * 2.0; 
-        time += 0.01 + params.speed * 0.1 + boost * 0.05;
+        time += (0.01 + params.speed * 0.1 + boost * 0.05) * timeScale;
         
         for(let k=0; k<disturbMap.length; k++) disturbMap[k] *= 0.94;
 
@@ -366,9 +389,12 @@
     ];
 
     let dotX = 0, dotY = 0; 
+    let lastGraphFrame = 0;
 
-    function drawGraph() {
+    function drawGraph(frameTime = 0) {
         requestAnimationFrame(drawGraph);
+        if (frameTime - lastGraphFrame < 50) return;
+        lastGraphFrame = frameTime;
         const w = graphC.width, h = graphC.height;
         const cx = w/2, cy = h/2, r = w/2 - 25;
 
@@ -410,11 +436,15 @@
     // ============================================
     // PART 3: 音频处理 (Web Audio API)
     // ============================================
+    let audioInitialized = false;
+
     function initAudio() {
+        if (audioInitialized) return;
         setupTrack('happy', 'audio-happy');
         setupTrack('angry', 'audio-angry');
         setupTrack('sad', 'audio-sad');
         setupTrack('relaxed', 'audio-relaxed');
+        audioInitialized = true;
         updateAudioMix();
     }
 
@@ -422,7 +452,6 @@
         const audioEl = document.getElementById(elementId);
         audioEl.volume = 0;
         audioElements[key] = audioEl;
-        audioEl.play().catch(showAudioError);
     }
 
     function showAudioError(error) {
@@ -444,7 +473,13 @@
             const target = currentKey === 'neutral'
                 ? (k === 'relaxed' ? 0.35 : 0)
                 : (k === currentKey ? volumeSettings[k] : 0);
-            if (audioElements[k]) audioElements[k].volume = Math.max(0, Math.min(1, target));
+            if (audioElements[k]) {
+                const volume = Math.max(0, Math.min(1, target));
+                audioElements[k].volume = volume;
+                if (volume > 0 && audioElements[k].paused) {
+                    audioElements[k].play().catch(showAudioError);
+                }
+            }
         });
     }
 
@@ -489,6 +524,7 @@
 
     let smoothSpeed = 0, smoothStride = 0, smoothPosture = 0;
     let lastHipY = 0;
+    let lastPoseResultAt = 0;
     let currentKey = "neutral";
     let pendingKey = "neutral";
     let pendingSince = 0;
@@ -711,15 +747,27 @@
 
     function onPoseResults(results) {
         skCtx.clearRect(0, 0, 640, 360);
+        if (results.image) {
+            skCtx.drawImage(results.image, 0, 0, 640, 360);
+        }
+        cameraStatus.innerText = 'AI 已就绪';
+        cameraStatus.style.display = 'none';
         if (results.poseLandmarks) {
             bodyDetected = true;
             const lm = results.poseLandmarks;
             drawConnectors(skCtx, lm, POSE_CONNECTIONS, {color: '#0ff', lineWidth: 2});
             drawLandmarks(skCtx, lm, {color: '#f0f', lineWidth: 1, radius: 2});
 
+            const poseNow = performance.now();
+            const frameDuration = lastPoseResultAt
+                ? Math.max(16, Math.min(200, poseNow - lastPoseResultAt))
+                : 1000 / 30;
             const hipY = (lm[23].y + lm[24].y)/2;
-            let speed = Math.abs(hipY - lastHipY) * 1000;
+            const speed = lastPoseResultAt
+                ? Math.abs(hipY - lastHipY) * 1000 * ((1000 / 30) / frameDuration)
+                : 0;
             lastHipY = hipY;
+            lastPoseResultAt = poseNow;
             smoothSpeed = smoothSpeed * 0.9 + speed * 0.1;
 
             const stride = Math.abs(lm[27].x - lm[28].x) * 100;
@@ -743,21 +791,155 @@
         }
     }
 
-    const pose = new Pose({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`});
-    pose.setOptions({modelComplexity: 1, smoothLandmarks: true});
-    pose.onResults(onPoseResults);
+    const videoEl = document.getElementsByClassName('input_video')[0];
+    const overlayEl = document.getElementById('overlay');
+    const startupStatus = document.getElementById('startup-status');
+    const cameraStatus = document.getElementById('camera-status');
+    const POSE_ASSET_BASE = 'vendor/mediapipe/pose/';
+    const POSE_FRAME_INTERVAL = 1000 / 15;
 
-    const camera = new Camera(document.getElementsByClassName('input_video')[0], {
-        onFrame: async () => { await pose.send({image: document.getElementsByClassName('input_video')[0]}); },
-        width: 640, height: 360
-    });
+    let pose = null;
+    let cameraStream = null;
+    let experienceStarting = false;
+    let experienceStarted = false;
+    let previewActive = false;
+    let poseLoopActive = false;
+    let poseBusy = false;
+    let lastPoseFrame = 0;
+    let mediaPipeLoadPromise = null;
 
-    function startExperience() {
-        document.getElementById('overlay').style.display = 'none';
-        initAudio(); // 初始化音频
-        camera.start();
-        drawFluid();
-        drawGraph();
+    function loadScriptOnce(src) {
+        return new Promise((resolve, reject) => {
+            const existing = document.querySelector(`script[data-src="${src}"]`);
+            if (existing) {
+                if (existing.dataset.loaded === 'true') resolve();
+                else {
+                    existing.addEventListener('load', resolve, { once: true });
+                    existing.addEventListener('error', reject, { once: true });
+                }
+                return;
+            }
+
+            const script = document.createElement('script');
+            script.src = src;
+            script.async = true;
+            script.dataset.src = src;
+            script.addEventListener('load', () => {
+                script.dataset.loaded = 'true';
+                resolve();
+            }, { once: true });
+            script.addEventListener('error', () => reject(new Error(`加载失败：${src}`)), { once: true });
+            document.head.appendChild(script);
+        });
+    }
+
+    function loadMediaPipeLibraries() {
+        if (!mediaPipeLoadPromise) {
+            mediaPipeLoadPromise = Promise.all([
+                loadScriptOnce(`${POSE_ASSET_BASE}pose.js`),
+                loadScriptOnce('vendor/mediapipe/drawing_utils/drawing_utils.js')
+            ]);
+        }
+        return mediaPipeLoadPromise;
+    }
+
+    async function startCameraStream() {
+        if (cameraStream) return;
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            throw new Error('当前浏览器无法访问摄像头');
+        }
+
+        cameraStream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: {
+                facingMode: 'user',
+                width: { ideal: 480 },
+                height: { ideal: 270 },
+                frameRate: { ideal: 24, max: 30 }
+            }
+        });
+        videoEl.srcObject = cameraStream;
+        await videoEl.play();
+    }
+
+    function drawCameraPreview() {
+        if (!previewActive) return;
+        if (!poseLoopActive && videoEl.readyState >= 2) {
+            skCtx.clearRect(0, 0, 640, 360);
+            skCtx.drawImage(videoEl, 0, 0, 640, 360);
+        }
+        requestAnimationFrame(drawCameraPreview);
+    }
+
+    async function initializePose() {
+        pose = new Pose({
+            locateFile: (file) => new URL(`${POSE_ASSET_BASE}${file}`, window.location.href).href
+        });
+        pose.setOptions({
+            modelComplexity: 0,
+            smoothLandmarks: true,
+            enableSegmentation: false,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+        pose.onResults(onPoseResults);
+    }
+
+    function processPoseFrame(frameTime) {
+        if (!poseLoopActive) return;
+        requestAnimationFrame(processPoseFrame);
+
+        if (poseBusy || videoEl.readyState < 2 || frameTime - lastPoseFrame < POSE_FRAME_INTERVAL) {
+            return;
+        }
+
+        lastPoseFrame = frameTime;
+        poseBusy = true;
+        pose.send({ image: videoEl })
+            .catch((error) => {
+                console.error('Pose processing failed:', error);
+                cameraStatus.style.display = 'block';
+                cameraStatus.innerText = '姿态识别暂时失败，请刷新重试';
+            })
+            .finally(() => { poseBusy = false; });
+    }
+
+    async function startExperience() {
+        if (experienceStarting || experienceStarted) return;
+        experienceStarting = true;
+        startupStatus.innerText = '正在请求摄像头权限…';
+        cameraStatus.innerText = '正在启动摄像头…';
+
+        // 只启动当前需要的音乐，避免四首 MP3 与姿态模型同时抢占网络。
+        initAudio();
+
+        try {
+            await startCameraStream();
+
+            experienceStarted = true;
+            previewActive = true;
+            overlayEl.style.display = 'none';
+            cameraStatus.innerText = '摄像头已启动 · 正在加载轻量 AI 模型…';
+            drawCameraPreview();
+            drawFluid();
+            drawGraph();
+
+            await loadMediaPipeLibraries();
+            await initializePose();
+
+            poseLoopActive = true;
+            cameraStatus.innerText = '轻量 AI 模型加载中…';
+            requestAnimationFrame(processPoseFrame);
+        } catch (error) {
+            console.error('Experience startup failed:', error);
+            startupStatus.innerText = `启动失败：${error.message}。点击重试。`;
+            cameraStatus.innerText = '摄像头启动失败';
+            overlayEl.style.display = 'flex';
+            experienceStarted = false;
+            previewActive = false;
+        } finally {
+            experienceStarting = false;
+        }
     }
   </script>
 </body>
