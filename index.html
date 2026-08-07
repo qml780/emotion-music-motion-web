@@ -437,6 +437,7 @@
     // PART 3: 音频处理 (Web Audio API)
     // ============================================
     let audioInitialized = false;
+    let audioPlaybackStarted = false;
 
     function initAudio() {
         if (audioInitialized) return;
@@ -445,6 +446,11 @@
         setupTrack('sad', 'audio-sad');
         setupTrack('relaxed', 'audio-relaxed');
         audioInitialized = true;
+    }
+
+    function startAudioPlayback() {
+        if (audioPlaybackStarted) return;
+        audioPlaybackStarted = true;
         updateAudioMix();
     }
 
@@ -476,7 +482,7 @@
             if (audioElements[k]) {
                 const volume = Math.max(0, Math.min(1, target));
                 audioElements[k].volume = volume;
-                if (volume > 0 && audioElements[k].paused) {
+                if (audioPlaybackStarted && volume > 0 && audioElements[k].paused) {
                     audioElements[k].play().catch(showAudioError);
                 }
             }
@@ -746,17 +752,13 @@
     }
 
     function onPoseResults(results) {
-        skCtx.clearRect(0, 0, 640, 360);
-        if (results.image) {
-            skCtx.drawImage(results.image, 0, 0, 640, 360);
-        }
+        latestPoseLandmarks = results.poseLandmarks || null;
         cameraStatus.innerText = 'AI 已就绪';
         cameraStatus.style.display = 'none';
+        startAudioPlayback();
         if (results.poseLandmarks) {
             bodyDetected = true;
             const lm = results.poseLandmarks;
-            drawConnectors(skCtx, lm, POSE_CONNECTIONS, {color: '#0ff', lineWidth: 2});
-            drawLandmarks(skCtx, lm, {color: '#f0f', lineWidth: 1, radius: 2});
 
             const poseNow = performance.now();
             const frameDuration = lastPoseResultAt
@@ -797,12 +799,15 @@
     const cameraStatus = document.getElementById('camera-status');
     const POSE_ASSET_BASE = 'vendor/mediapipe/pose/';
     const POSE_FRAME_INTERVAL = 1000 / 15;
+    const PREVIEW_FRAME_INTERVAL = 1000 / 30;
 
     let pose = null;
     let cameraStream = null;
     let experienceStarting = false;
     let experienceStarted = false;
     let previewActive = false;
+    let latestPoseLandmarks = null;
+    let lastPreviewFrame = 0;
     let poseLoopActive = false;
     let poseBusy = false;
     let lastPoseFrame = 0;
@@ -843,6 +848,35 @@
         return mediaPipeLoadPromise;
     }
 
+    function warmPoseCache() {
+        if (navigator.connection && navigator.connection.saveData) return;
+
+        const files = [
+            'pose.js',
+            'pose_landmark_lite.tflite',
+            'pose_solution_packed_assets_loader.js',
+            'pose_solution_packed_assets.data',
+            'pose_solution_simd_wasm_bin.js',
+            'pose_solution_simd_wasm_bin.wasm',
+            'pose_web.binarypb'
+        ];
+
+        files.forEach((file) => {
+            fetch(`${POSE_ASSET_BASE}${file}`, {
+                cache: 'force-cache',
+                priority: 'low'
+            }).catch(() => {});
+        });
+        fetch('vendor/mediapipe/drawing_utils/drawing_utils.js', {
+            cache: 'force-cache',
+            priority: 'low'
+        }).catch(() => {});
+    }
+
+    window.addEventListener('load', () => {
+        setTimeout(warmPoseCache, 600);
+    }, { once: true });
+
     async function startCameraStream() {
         if (cameraStream) return;
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -862,13 +896,28 @@
         await videoEl.play();
     }
 
-    function drawCameraPreview() {
+    function drawCameraPreview(frameTime = 0) {
         if (!previewActive) return;
-        if (!poseLoopActive && videoEl.readyState >= 2) {
+        requestAnimationFrame(drawCameraPreview);
+
+        if (frameTime - lastPreviewFrame < PREVIEW_FRAME_INTERVAL) return;
+        lastPreviewFrame = frameTime;
+
+        if (videoEl.readyState >= 2) {
             skCtx.clearRect(0, 0, 640, 360);
             skCtx.drawImage(videoEl, 0, 0, 640, 360);
+            if (latestPoseLandmarks) {
+                drawConnectors(skCtx, latestPoseLandmarks, POSE_CONNECTIONS, {
+                    color: '#0ff',
+                    lineWidth: 2
+                });
+                drawLandmarks(skCtx, latestPoseLandmarks, {
+                    color: '#f0f',
+                    lineWidth: 1,
+                    radius: 2
+                });
+            }
         }
-        requestAnimationFrame(drawCameraPreview);
     }
 
     async function initializePose() {
@@ -910,7 +959,7 @@
         startupStatus.innerText = '正在请求摄像头权限…';
         cameraStatus.innerText = '正在启动摄像头…';
 
-        // 只启动当前需要的音乐，避免四首 MP3 与姿态模型同时抢占网络。
+        // 先完成音频解锁，但等第一帧 AI 结果后再下载音乐，优先保障摄像头。
         initAudio();
 
         try {
@@ -919,7 +968,7 @@
             experienceStarted = true;
             previewActive = true;
             overlayEl.style.display = 'none';
-            cameraStatus.innerText = '摄像头已启动 · 正在加载轻量 AI 模型…';
+            cameraStatus.innerText = '摄像头已启动 · AI 首次加载约需 15–30 秒…';
             drawCameraPreview();
             drawFluid();
             drawGraph();
