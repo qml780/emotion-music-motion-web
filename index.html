@@ -259,7 +259,8 @@
     function rgbToHex(c) {
         return "#" + ((1<<24) + (Math.floor(c.r)<<16) + (Math.floor(c.g)<<8) + Math.floor(c.b)).toString(16).slice(1);
     }
-    function lerp(a, b, t) { return a + (b - a) * t; }
+    // 使用独有名称，避免 MediaPipe drawing_utils 的全局 lerp 覆盖流体计算。
+    function fluidLerp(a, b, t) { return a + (b - a) * t; }
 
     const ui = {
         speed: document.getElementById('pSpeed'),
@@ -294,11 +295,11 @@
         lastFluidFrame = frameTime;
         const timeScale = Math.min(2.5, frameDelta / (1000 / 60));
 
-        for(let k in params) params[k] = lerp(params[k], targetParams[k], 0.05);
+        for(let k in params) params[k] = fluidLerp(params[k], targetParams[k], 0.05);
         ['base','mid','high'].forEach(k => {
-            colors[k].r = lerp(colors[k].r, targetColors[k].r, 0.05);
-            colors[k].g = lerp(colors[k].g, targetColors[k].g, 0.05);
-            colors[k].b = lerp(colors[k].b, targetColors[k].b, 0.05);
+            colors[k].r = fluidLerp(colors[k].r, targetColors[k].r, 0.05);
+            colors[k].g = fluidLerp(colors[k].g, targetColors[k].g, 0.05);
+            colors[k].b = fluidLerp(colors[k].b, targetColors[k].b, 0.05);
         });
 
         // 获取音频能量来驱动视觉
@@ -583,8 +584,8 @@
         bleUi.status.dataset.state = state;
     }
 
-    function applyEmotion(newKey) {
-        if (newKey === currentKey) return;
+    function applyEmotion(newKey, force = false) {
+        if (newKey === currentKey && !force) return;
 
         currentKey = newKey;
         titleEl.innerText = presets[newKey].label;
@@ -969,6 +970,7 @@
             previewActive = true;
             overlayEl.style.display = 'none';
             cameraStatus.innerText = '摄像头已启动 · AI 首次加载约需 15–30 秒…';
+            applyEmotion(currentKey, true);
             drawCameraPreview();
             drawFluid();
             drawGraph();
